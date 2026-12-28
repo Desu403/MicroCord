@@ -1,6 +1,5 @@
 import requests
 
-from types import SimpleNamespace
 from .user import User
 
 class Interaction:
@@ -8,7 +7,7 @@ class Interaction:
         self.id = data.id
         self.token = data.token
         self.name = data.data.name
-        self.author = User(self.token, data.member.user)
+        self.author = User(self.token, data.member.user if data.member else data.user)  # no member in DMs
 
     def __repr__(self):
         return f"MicroCord.Interaction(id={self.id}, name={self.name}, author={self.author})"
@@ -21,4 +20,4 @@ class Interaction:
                 "embeds": [embed.to_dict()] if embed else []
             }
         }
-        requests.post(f"https://discord.com/api/interactions/{self.id}/{self.token}/callback", json=payload)
+        requests.post(f"https://discord.com/api/v10/interactions/{self.id}/{self.token}/callback", json=payload)

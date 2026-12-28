@@ -1,5 +1,3 @@
-from types import SimpleNamespace
-
 from .user import User
 
 class Channel:

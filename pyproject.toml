@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "microcord-de4su"
+version = "2.0.0"
+description = "Minimal Discord library with slash commands, made for simple bots"
+readme = "README.md"
+requires-python = ">=3.8"
+dependencies = ["websocket-client>=1.6", "requests>=2.31", "munch>=4.0"]
+
+[tool.setuptools]
+packages = ["microcord"]

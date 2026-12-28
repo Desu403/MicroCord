@@ -1,4 +1,3 @@
-from types import SimpleNamespace
 from munch import DefaultMunch
 
 import requests

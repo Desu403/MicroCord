@@ -11,5 +11,11 @@ class User:
         try: self.bot = data.bot
         except: self.bot = None
 
+    def __str__(self):
+        # Discord replaced name#1234 with unique usernames ("0" means none).
+        if self.discriminator and self.discriminator != "0":
+            return f"{self.username}#{self.discriminator}"
+        return self.username
+
     def __repr__(self):
         return f"MicroCord.User(username={self.username}, id={self.id}, discriminator={self.discriminator}, avatar={self.avatar}, verified={self.verified}, bot={self.bot})"
