@@ -33,11 +33,16 @@ class Embed:
         })
 
     def to_dict(self):
-        return {
+        data = {
             "title": self.title,
             "description": self.description,
             "color": self.color,
-            "footer": self.footer,
-            "author": self.author,
-            "fields": self.fields,
         }
+        # Parts that were never set are left out: Discord wants a footer to
+        # have text and an author to have a name.
+        for key, part in (("footer", self.footer), ("author", self.author)):
+            if part:
+                data[key] = {k: v for k, v in part.items() if v is not None}
+        if self.fields:
+            data["fields"] = self.fields
+        return data

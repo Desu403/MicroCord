@@ -1,5 +1,6 @@
 import json
 import random
+import socket
 import threading
 import time
 
@@ -9,7 +10,7 @@ from munch import DefaultMunch
 
 from .guild import Guild
 from .intents import Intents
-from .interaction import Interaction
+from .interaction import USER_AGENT, Interaction
 from .message import Message
 from .user import User
 
@@ -27,14 +28,24 @@ FATAL_CLOSE_CODES = {
     4014: "Intents not allowed: turn them on under Bot > Privileged Gateway Intents in the Discord developer portal",
 }
 
+# Closing with 1000 or 1001 ends the session on Discord's side. To resume it,
+# the connection has to be closed with any other code.
+RECONNECT = 4000
+
+
+class GatewaySocket(websocket.WebSocket):
+    def send_close(self, status: int = RECONNECT, reason: bytes = b""):
+        """websocket-client answers Discord's close with this, using 1000."""
+        super().send_close(status, reason)
+
 
 class Client:
     def __init__(self, token):
         self.token = token
         self.commands = {}
         self.session = requests.Session()
-        self.session.headers.update({"Authorization": f"Bot {self.token}"})
-        x = self.session.get(f"{API}/users/@me")
+        self.session.headers.update({"Authorization": f"Bot {self.token}", "User-Agent": USER_AGENT})
+        x = self.request("get", f"{API}/users/@me")
         if x.status_code == 401:
             raise SystemExit("[ Error ] Token invalid")
         x.raise_for_status()
@@ -48,6 +59,24 @@ class Client:
         self.user = None
         self.guilds = None
         self.ws = None
+        self.failed_connects = 0
+
+    def request(self, method: str, url: str, **kwargs):
+        """An HTTP request that waits and tries again when Discord answers
+        429 (too many requests)."""
+        for attempt in range(5):
+            x = getattr(self.session, method)(url, timeout=30, **kwargs)
+            if x.status_code != 429 or attempt == 4:
+                break
+            try:
+                wait = float(x.json()["retry_after"])
+            except (ValueError, KeyError, TypeError):
+                wait = float(x.headers.get("Retry-After", 5))
+            if wait > 60:  # a daily limit: better to say so than to hang
+                break
+            print(f"[ INFO ] Rate limited, waiting {wait:.1f}s")
+            time.sleep(wait)
+        return x
 
     def command(self, name: str = None, description: str = None, json: dict = None, guild_id: int = None):
         def decorator(function):
@@ -57,7 +86,7 @@ class Client:
             url = f"{API}/applications/{self.id}"
             if guild_id:
                 url += f"/guilds/{guild_id}"
-            x = self.session.post(f"{url}/commands", json=payload)
+            x = self.request("post", f"{url}/commands", json=payload)
             if x.status_code == 403:
                 raise SystemExit("[ Error ] Missing slash command access")
             x.raise_for_status()
@@ -91,10 +120,9 @@ class Client:
             self.session_id = d.session_id
             self.resume_gateway_url = d.resume_gateway_url
             self.user = User(self.token, d.user)
-            guilds = self.session.get(f"{API}/users/@me/guilds").json()
-            self.guilds = [Guild(self.token, DefaultMunch.fromDict(x)) for x in guilds]
-            if self.ready:
-                self.call(self.ready)
+            self.guilds = []
+            # In a thread, so a slow request doesn't hold up the gateway.
+            self.call(self.on_ready)
 
         elif event == "GUILD_CREATE" and self.guild_create:
             self.call(self.guild_create, Guild(self.token, d))
@@ -105,19 +133,40 @@ class Client:
         elif event == "INTERACTION_CREATE" and d.type == 2 and d.data.name in self.commands:
             self.call(self.commands[d.data.name], Interaction(d))
 
-    def heartbeat(self, ws, interval: float, stop: threading.Event):
+    def on_ready(self):
+        try:
+            x = self.request("get", f"{API}/users/@me/guilds")
+            x.raise_for_status()
+            self.guilds = [Guild(self.token, DefaultMunch.fromDict(g)) for g in x.json()]
+        except (requests.RequestException, ValueError) as e:
+            print(f"[ Error ] Could not get the server list: {e}")
+        if self.ready:
+            self.ready()
+
+    def heartbeat(self, ws, interval: float, stop: threading.Event, acknowledged: threading.Event):
         # The first one comes after a random part of the interval, as Discord asks.
         wait = interval * random.random()
         while not stop.wait(wait):
             wait = interval
             try:
-                if not self.acknowledged:
-                    ws.close()  # connection is dead: the main loop reconnects
+                if not acknowledged.is_set():
+                    self.drop(ws)  # connection is dead: the main loop reconnects
                     return
-                self.acknowledged = False
+                acknowledged.clear()
                 ws.send(json.dumps({"op": 1, "d": self.sequence}))
             except Exception:
                 return
+
+    def drop(self, ws):
+        """Ends a dead connection from the heartbeat thread, keeping the session."""
+        try:
+            ws.send_close(RECONNECT)
+        except (OSError, websocket.WebSocketException):
+            pass
+        try:
+            ws.sock.shutdown(socket.SHUT_RDWR)  # wakes up the waiting recv
+        except (OSError, AttributeError):
+            pass
 
     def identify(self):
         self.send(2, {
@@ -132,8 +181,19 @@ class Client:
     def connect(self):
         """One connection, from start to end. Returns the close code, if any."""
         url = self.resume_gateway_url or "wss://gateway.discord.gg"
-        self.ws = websocket.create_connection(url.rstrip("/") + GATEWAY_QUERY)
+        try:
+            self.ws = websocket.create_connection(
+                url.rstrip("/") + GATEWAY_QUERY, timeout=30, class_=GatewaySocket)
+        except (OSError, websocket.WebSocketException):
+            # If resuming keeps failing, start over at the normal address.
+            self.failed_connects += 1
+            if self.failed_connects >= 3:
+                self.forget_session()
+            raise
+        self.failed_connects = 0
         stop = threading.Event()
+        acknowledged = threading.Event()  # one per connection
+        status = RECONNECT
         try:
             while True:
                 opcode, raw = self.ws.recv_data()
@@ -144,10 +204,11 @@ class Client:
                     self.sequence = i.s
 
                 if i.op == 10:  # hello
-                    self.acknowledged = True
+                    self.ws.settimeout(None)  # from here the heartbeat watches the connection
+                    acknowledged.set()
                     threading.Thread(
                         target=self.heartbeat,
-                        args=(self.ws, i.d.heartbeat_interval / 1000, stop),
+                        args=(self.ws, i.d.heartbeat_interval / 1000, stop, acknowledged),
                         daemon=True,
                     ).start()
                     if self.session_id:
@@ -155,7 +216,7 @@ class Client:
                     else:
                         self.identify()
                 elif i.op == 11:  # heartbeat received
-                    self.acknowledged = True
+                    acknowledged.set()
                 elif i.op == 1:  # Discord wants a heartbeat now
                     self.send(1, self.sequence)
                 elif i.op == 7:  # please reconnect
@@ -167,9 +228,13 @@ class Client:
                     return None
                 elif i.op == 0:
                     self.dispatch(i.t, i.d)
+        except KeyboardInterrupt:
+            status = websocket.STATUS_NORMAL  # really leaving: go offline now
+            raise
         finally:
             stop.set()
-            self.ws.close()
+            self.ws.close(status=status)
+            self.ws.shutdown()
 
     def run(self, intents: int = Intents.DEFAULT):
         """Connects and stays connected until Ctrl+C or a fatal error."""
